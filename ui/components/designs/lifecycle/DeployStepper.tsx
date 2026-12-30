@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+﻿import React, { useMemo, useState } from 'react';
 import { ValidateDesign } from './ValidateDesign';
 import { DryRunDesign, getTotalCountOfDeploymentErrors } from './DryRun';
 import {
@@ -17,6 +17,15 @@ import { DeploymentSelectorIcon } from '@/assets/icons/DeploymentSelectorIcon';
 import CheckIcon from '@/assets/icons/CheckIcon';
 import { DeploymentTargetContext, SelectTargetEnvironments } from './SelectDeploymentTarget';
 import { FinalizeDeployment } from './finalizeDeployment';
+import { EnvironmentRecoveryPreflight } from './EnvironmentRecoveryPreflight';
+import {
+  evaluateRecovery,
+  extractExpectedResourcesWithIssues,
+  validateEnvironment,
+} from '@/utils/environmentRecovery';
+import type { RecoveryOutcome, TutorialStep, ValidationReport } from '@/utils/environmentRecovery';
+import { useEnvironmentRecoveryResources } from '@/utils/hooks/useEnvironmentRecoveryResources';
+
 import { selectAllSelectedK8sConnections } from '@/store/slices/globalEnvironmentContext';
 import {
   useDryRunValidationResults,
@@ -58,7 +67,13 @@ const StepContent = styled('div', {
   backgroundColor: backgroundColor || theme.palette.background.default,
 }));
 
-export const FinishDeploymentStep = ({ perform_deployment, deployment_type, autoOpenView }) => {
+export const FinishDeploymentStep = ({
+  perform_deployment,
+  deployment_type,
+  autoOpenView,
+  onDeploymentComplete,
+  onDeploymentError,
+}) => {
   const { operationsCenterActorRef } = useContext(NotificationCenterContext);
 
   const [isDeploying, setIsDeploying] = useState(false);
@@ -67,13 +82,26 @@ export const FinishDeploymentStep = ({ perform_deployment, deployment_type, auto
   const router = useRouter();
 
   useEffect(() => {
+    let isMounted = true;
+
+    setIsDeploying(true);
+
     try {
-      setIsDeploying(true);
-      perform_deployment();
+      Promise.resolve(perform_deployment()).catch((error) => {
+        if (!isMounted) return;
+        setDeployError(error);
+        setIsDeploying(false);
+        onDeploymentError?.(error);
+      });
     } catch (error) {
       setDeployError(error);
       setIsDeploying(false);
+      onDeploymentError?.(error);
     }
+
+    return () => {
+      isMounted = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -84,6 +112,7 @@ export const FinishDeploymentStep = ({ perform_deployment, deployment_type, auto
         if (serverEvent.action === deployment_type) {
           setIsDeploying(false);
           setDeployEvent(serverEvent);
+          onDeploymentComplete?.(serverEvent);
 
           if (autoOpenView && serverEvent.severity == SEVERITY.SUCCESS) {
             const { designName, designId } = getDesignEventIdentity(serverEvent?.metadata);
@@ -94,7 +123,14 @@ export const FinishDeploymentStep = ({ perform_deployment, deployment_type, auto
     );
 
     return () => subscription.unsubscribe();
-  }, []);
+  }, [
+    operationsCenterActorRef,
+    deployment_type,
+    autoOpenView,
+    router,
+    onDeploymentComplete,
+    onDeploymentError,
+  ]);
 
   const progressMessage = `${capitalize(deployment_type)}ing  design`;
 
@@ -185,6 +221,8 @@ const DryRunStep = ({
   );
 };
 
+const EMPTY_TUTORIAL_STEPS: TutorialStep[] = [];
+
 // Component to handle the deployment process ie. deploy, undeploy and update ( as all have similar steps)
 // canNavigateToErrors: see ValidateDesign. True by default for Kanvas Designer;
 // Meshery UI pages, which have no designer to navigate into, pass false.
@@ -195,10 +233,16 @@ export const UpdateDeploymentStepper = ({
   design,
   validationMachine,
   canNavigateToErrors = true,
+  enableEnvironmentRecovery = false,
+  tutorialSteps = EMPTY_TUTORIAL_STEPS,
 }) => {
   const [includeDependencies, setIncludeDependencies] = useState(false);
   const [bypassDryRun, setBypassDryRun] = useState(false);
   const [openInOperator, setOpenInOperator] = useState(false);
+  const [environmentRecoveryCanProceed, setEnvironmentRecoveryCanProceed] = useState(false);
+  const [recoveryDeploymentEvent, setRecoveryDeploymentEvent] = useState(null);
+  const [recoveryBeforeReport, setRecoveryBeforeReport] = useState<ValidationReport | null>(null);
+  const [recoveryOutcome, setRecoveryOutcome] = useState<RecoveryOutcome | null>(null);
 
   const dryRunErrors = useDryRunValidationResults(validationMachine);
   const totalDryRunErrors = getTotalCountOfDeploymentErrors(dryRunErrors);
@@ -207,9 +251,78 @@ export const UpdateDeploymentStepper = ({
 
   const selectedK8sConnections = useSelector(selectAllSelectedK8sConnections);
 
-  const selectedDeployableK8scontextIds = selectedK8sConnections.map(
-    (k8sConnection) => k8sConnection.metadata.id,
+  const selectedDeployableK8scontextIds = useMemo(
+    () => selectedK8sConnections.map((k8sConnection) => k8sConnection.metadata.id),
+    [selectedK8sConnections],
   );
+  const { loadResources: loadRecoveryResources } = useEnvironmentRecoveryResources(
+    selectedDeployableK8scontextIds,
+  );
+
+  const expectedRecoveryResources = useMemo(
+    () => extractExpectedResourcesWithIssues(design),
+    [design],
+  );
+
+  useEffect(() => {
+    if (!enableEnvironmentRecovery || !recoveryDeploymentEvent || !recoveryBeforeReport) {
+      return;
+    }
+
+    let active = true;
+
+    const validateAfterDeployment = async () => {
+      try {
+        const live = await loadRecoveryResources();
+        const afterReport = validateEnvironment({
+          reachability: 'reachable',
+          expected: expectedRecoveryResources.resources,
+          live,
+          steps: tutorialSteps,
+          unresolved: expectedRecoveryResources.unresolved,
+        });
+
+        if (active) {
+          setRecoveryOutcome(
+            evaluateRecovery({
+              before: recoveryBeforeReport,
+              after: afterReport,
+            }),
+          );
+        }
+      } catch {
+        if (active) {
+          const afterReport = validateEnvironment({
+            reachability: 'unknown',
+            expected: expectedRecoveryResources.resources,
+            live: [],
+            steps: tutorialSteps,
+            unresolved: expectedRecoveryResources.unresolved,
+          });
+
+          setRecoveryOutcome(
+            evaluateRecovery({
+              before: recoveryBeforeReport,
+              after: afterReport,
+            }),
+          );
+        }
+      }
+    };
+
+    void validateAfterDeployment();
+
+    return () => {
+      active = false;
+    };
+  }, [
+    enableEnvironmentRecovery,
+    recoveryDeploymentEvent,
+    recoveryBeforeReport,
+    loadRecoveryResources,
+    expectedRecoveryResources,
+    tutorialSteps,
+  ]);
 
   const FinalizeBackgroundColor = theme.palette?.background?.blur.light;
   const actionFunction = () => {
@@ -248,6 +361,27 @@ export const UpdateDeploymentStepper = ({
         icon: EnvironmentIcon,
         label: 'Identify Environments',
       },
+      ...(enableEnvironmentRecovery
+        ? [
+            {
+              component: (
+                <StepContent>
+                  <EnvironmentRecoveryPreflight
+                    design={design}
+                    selectedContextIds={selectedDeployableK8scontextIds}
+                    tutorialSteps={tutorialSteps}
+                    onCanProceedChange={setEnvironmentRecoveryCanProceed}
+                    onReportChange={setRecoveryBeforeReport}
+                  />
+                </StepContent>
+              ),
+              helpText:
+                'Check the selected Kubernetes environment against the saved design and identify affected tutorial steps.',
+              label: 'Environment Recovery',
+              icon: EnvironmentIcon,
+            },
+          ]
+        : []),
       {
         component: (
           <StepContent>
@@ -296,7 +430,30 @@ export const UpdateDeploymentStepper = ({
               deployment_type={deployment_type}
               perform_deployment={actionFunction}
               autoOpenView={openInOperator}
+              onDeploymentComplete={
+                enableEnvironmentRecovery ? setRecoveryDeploymentEvent : undefined
+              }
+              onDeploymentError={
+                enableEnvironmentRecovery ? () => setRecoveryOutcome('recovery-failed') : undefined
+              }
             />{' '}
+            {enableEnvironmentRecovery && recoveryOutcome ? (
+              <Typography role="status" aria-live="polite">
+                {
+                  {
+                    recovered: 'Recovery complete. All required resources are available.',
+                    'partially-recovered':
+                      'Recovery partially completed. Some required resources still need attention.',
+                    'recovery-failed':
+                      'Recovery failed. The required environment resources could not be restored.',
+                    'environment-unavailable':
+                      'The Kubernetes environment is unavailable. Check the connection and try again.',
+                    'validation-inconclusive':
+                      'Recovery was attempted, but the environment could not be fully validated.',
+                  }[recoveryOutcome]
+                }
+              </Typography>
+            ) : null}
           </StepContent>
         ),
         helpText:
@@ -306,6 +463,8 @@ export const UpdateDeploymentStepper = ({
       },
     ],
   });
+
+  const dryRunStepIndex = enableEnvironmentRecovery ? 3 : 2;
 
   const transitionConfig = {
     0: {
@@ -318,20 +477,29 @@ export const UpdateDeploymentStepper = ({
       nextButtonText: 'Next',
       nextAction: () => deployStepper.handleNext(),
     },
-    2: {
+    ...(enableEnvironmentRecovery
+      ? {
+          2: {
+            canGoNext: () => environmentRecoveryCanProceed,
+            nextButtonText: 'Next',
+            nextAction: () => deployStepper.handleNext(),
+          },
+        }
+      : {}),
+    [dryRunStepIndex]: {
       canGoNext: () => !isDryRunning & (totalDryRunErrors == 0 || bypassDryRun),
       nextButtonText: 'Next',
       nextAction: () => deployStepper.handleNext(),
     },
-    3: {
+    [dryRunStepIndex + 1]: {
       canGoNext: () => true,
       nextButtonText: capitalize(deployment_type),
       nextAction: () => {
         deployStepper.handleNext();
       },
     },
-    4: {
-      canGoNext: () => true,
+    [dryRunStepIndex + 2]: {
+      canGoNext: () => !enableEnvironmentRecovery || recoveryOutcome !== null,
       nextButtonText: 'Finish',
       nextAction: handleClose,
     },
@@ -383,6 +551,8 @@ export const DeployStepper = ({
   validationMachine,
   handleDeploy,
   canNavigateToErrors = true,
+  enableEnvironmentRecovery = false,
+  tutorialSteps = EMPTY_TUTORIAL_STEPS,
 }) => (
   <ProviderStoreWrapper>
     <UpdateDeploymentStepper
@@ -391,6 +561,8 @@ export const DeployStepper = ({
       handlePerformDeployment={handleDeploy}
       validationMachine={validationMachine}
       canNavigateToErrors={canNavigateToErrors}
+      enableEnvironmentRecovery={enableEnvironmentRecovery}
+      tutorialSteps={tutorialSteps}
       deployment_type={DEPLOYMENT_TYPE.DEPLOY}
     />
   </ProviderStoreWrapper>

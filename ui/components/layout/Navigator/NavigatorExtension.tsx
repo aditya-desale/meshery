@@ -1,4 +1,4 @@
-import React, { useContext, useMemo } from 'react';
+﻿import React, { useCallback, useContext, useMemo } from 'react';
 import {
   createUseRemoteComponent,
   getDependencies,
@@ -20,7 +20,7 @@ import { DryRunDesign } from '../../designs/lifecycle/DryRun';
 import { DeployStepper, UnDeployStepper } from '../../designs/lifecycle/DeployStepper';
 import { designValidationMachine } from 'machines/validator/designValidator';
 import CAN from '@/utils/can';
-import { useHasPermission } from '@sistent/sistent';
+import { useHasPermission, useModal, Modal as SistentModal } from '@sistent/sistent';
 import { mesheryEventBus } from '@/utils/eventBus';
 import { ThemeTogglerCore } from '@/theme/hooks';
 import RJSFForm from '../../meshery-mesh-interface/PatternService/RJSF';
@@ -38,6 +38,12 @@ import { WorkspaceModalContext } from '@/utils/context/WorkspaceModalContextProv
 import { RelationshipEvaluationTraceFormatter } from '../NotificationCenter/formatters/relationship_evaluation';
 import { useRegistryModal } from '@/utils/hooks/useRegistryModal';
 import { MESHERY_EXTENSION_CONTRACT_VERSION } from '@sistent/sistent';
+import { useEnvironmentRecoveryResources } from '@/utils/hooks/useEnvironmentRecoveryResources';
+import { useActorRef } from '@xstate/react';
+import { useDeployPatternMutation } from '@/rtk-query/design';
+import { encodeDesignFile } from '@/utils/utils';
+import { updateProgress } from '@/store/slices/mesheryUi';
+import type { TutorialStep } from '@/utils/environmentRecovery';
 
 const requires = createRequires(getDependencies);
 const useRemoteComponent = createUseRemoteComponent({ requires });
@@ -57,7 +63,7 @@ const extensionExposedMesheryStore = {
 
 /**
  * Inert stand-in for the removed `subscribeConfiguration` GraphQL subscription.
- * Matches the old call shape — `(onNext, variables) => ({ dispose })` — so an
+ * Matches the old call shape â€” `(onNext, variables) => ({ dispose })` â€” so an
  * extension bundle published against the previous host contract still mounts and
  * unmounts cleanly. It never emits: `onNext` is intentionally never invoked.
  */
@@ -82,6 +88,11 @@ export type ExtensionInjectPropsDeps = {
   openWorkspaceModal: unknown;
   openRegistryModal: unknown;
   setCurrentLoadedResourceInOrgWorkspaceSession: unknown;
+  openEnvironmentRecoveryDeployModal?: (
+    design: unknown,
+    name?: string,
+    tutorialSteps?: TutorialStep[],
+  ) => void;
 };
 
 /**
@@ -100,6 +111,7 @@ export const buildExtensionInjectProps = ({
   openWorkspaceModal,
   openRegistryModal,
   setCurrentLoadedResourceInOrgWorkspaceSession,
+  openEnvironmentRecoveryDeployModal,
 }: ExtensionInjectPropsDeps) => ({
   // Lets an extension bundle detect that it was built against a different
   // contract revision than the host it was loaded into, which no build-time
@@ -150,18 +162,20 @@ export const buildExtensionInjectProps = ({
     useHasPermission,
     useFilterK8sContexts,
     useDynamicComponent,
+    useEnvironmentRecoveryResources,
   },
   mesheryStore: extensionExposedMesheryStore,
   currentOrganization,
   openWorkspaceModal,
   openRegistryModal,
   SetCurrentLoadedResourceInOrgWorkspaceSession: setCurrentLoadedResourceInOrgWorkspaceSession,
+  openEnvironmentRecoveryDeployModal,
 });
 
 /**
  * The `$$typeof` tags of the object-shaped values React accepts as a *component*
  * type. Deliberately an allow-list rather than a bare `'$$typeof' in component`
- * check: many React-internal values carry `$$typeof` without being components —
+ * check: many React-internal values carry `$$typeof` without being components â€”
  * most notably an already-rendered element (`<Foo />`), which a bundle can export
  * by accident. Accepting those would let the very failure this guard exists to
  * diagnose through to React's opaque "Element type is invalid" error.
@@ -232,7 +246,7 @@ function describeUnrenderableExport(url: string, exported: unknown): string {
 function NavigatorExtensionError({ error }: { error: unknown }) {
   return (
     <div role="alert">
-      <h2>Uh-oh!😔 Please pardon our mesh.</h2>
+      <h2>Uh-oh!ðŸ˜” Please pardon our mesh.</h2>
       <div
         style={{
           backgroundColor: '#1E2117',
@@ -260,14 +274,65 @@ function NavigatorExtension({ url }: NavigatorExtensionProps) {
   // and returns `module.exports.default` as the component. The remote bundle MUST
   // therefore export the component as a CommonJS default
   // (`module.exports = { default: Component, __esModule: true }`). NOTE: the hook
-  // does NOT throw when `.default` is missing — it returns `RemoteComponent ===
+  // does NOT throw when `.default` is missing â€” it returns `RemoteComponent ===
   // undefined` with `err === undefined`, so a mis-built bundle fails silently
-  // (no loader error; React then throws "Element type is invalid … got: undefined").
+  // (no loader error; React then throws "Element type is invalid â€¦ got: undefined").
   // If an extension renders as undefined with no error, inspect the bundle's export
   // shape, not this code. See meshery-extensions/docs/troubleshoot.md.
   const [loading, err, RemoteComponent] = useRemoteComponent(url);
   const { openModalWithDefault, onLoadResource } = useContext(WorkspaceModalContext);
   const registryModal = useRegistryModal();
+
+  const recoveryValidationActor = useActorRef(designValidationMachine);
+  const recoveryDeployModal = useModal({});
+  const [deployPatternMutation] = useDeployPatternMutation();
+
+  const handleRecoveryDeploy = useCallback(
+    async ({ design, selectedK8sContexts }) => {
+      updateProgress({ showProgress: true });
+
+      try {
+        return await deployPatternMutation({
+          patternFile: encodeDesignFile(design),
+          patternId: design.id,
+          selectedK8sContexts,
+        }).unwrap();
+      } finally {
+        updateProgress({ showProgress: false });
+      }
+    },
+    [deployPatternMutation],
+  );
+
+  const openEnvironmentRecoveryDeployModal = useCallback(
+    (design, name = 'Tutorial environment recovery', tutorialSteps?: TutorialStep[]) => {
+      if (
+        !design ||
+        typeof design !== 'object' ||
+        !('id' in design) ||
+        typeof design.id !== 'string' ||
+        !design.id
+      ) {
+        throw new Error('A valid saved Meshery design is required for recovery.');
+      }
+
+      recoveryDeployModal.openModal({
+        title: `Recover environment using "${name}"`,
+        reactNode: (
+          <DeployStepper
+            handleClose={recoveryDeployModal.closeModal}
+            validationMachine={recoveryValidationActor}
+            canNavigateToErrors={false}
+            design={design}
+            handleDeploy={handleRecoveryDeploy}
+            enableEnvironmentRecovery
+            tutorialSteps={tutorialSteps}
+          />
+        ),
+      });
+    },
+    [recoveryDeployModal, recoveryValidationActor, handleRecoveryDeploy, selectedK8sContexts],
+  );
 
   const injectProps = useMemo(
     () =>
@@ -278,6 +343,7 @@ function NavigatorExtension({ url }: NavigatorExtensionProps) {
         openWorkspaceModal: openModalWithDefault,
         openRegistryModal: registryModal,
         setCurrentLoadedResourceInOrgWorkspaceSession: onLoadResource,
+        openEnvironmentRecoveryDeployModal,
       }),
     [
       providerCapabilities,
@@ -286,6 +352,7 @@ function NavigatorExtension({ url }: NavigatorExtensionProps) {
       openModalWithDefault,
       registryModal,
       selectedK8sContexts,
+      openEnvironmentRecoveryDeployModal,
     ],
   );
 
@@ -304,9 +371,12 @@ function NavigatorExtension({ url }: NavigatorExtensionProps) {
   }
 
   return (
-    <DynamicFullScreenLoader isLoading={loading}>
-      {hasComponent ? <RemoteComponent injectProps={injectProps} /> : null}
-    </DynamicFullScreenLoader>
+    <>
+      <DynamicFullScreenLoader isLoading={loading}>
+        {hasComponent ? <RemoteComponent injectProps={injectProps} /> : null}
+      </DynamicFullScreenLoader>
+      <SistentModal {...recoveryDeployModal} />
+    </>
   );
 }
 

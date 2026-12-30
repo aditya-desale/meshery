@@ -61,12 +61,16 @@ export function createPatternsActions(deps) {
 
   const handleDeploy = async ({ design, selectedK8sContexts }) => {
     updateProgress({ showProgress: true });
-    await deployPatternMutation({
-      patternFile: encodeDesignFile(design),
-      patternId: design.id,
-      selectedK8sContexts,
-    });
-    updateProgress({ showProgress: false });
+
+    try {
+      return await deployPatternMutation({
+        patternFile: encodeDesignFile(design),
+        patternId: design.id,
+        selectedK8sContexts,
+      }).unwrap();
+    } finally {
+      updateProgress({ showProgress: false });
+    }
   };
 
   const handleUndeploy = async ({ design, selectedK8sContexts }) => {

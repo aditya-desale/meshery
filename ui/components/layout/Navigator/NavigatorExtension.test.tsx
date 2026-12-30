@@ -1,3 +1,17 @@
+vi.mock('@xstate/react', async (importOriginal) => {
+  const actor = {
+    send: () => {},
+    subscribe: () => ({ unsubscribe: () => {} }),
+    getSnapshot: () => ({ context: {}, matches: () => false }),
+  };
+  return { ...(await importOriginal()), useActorRef: () => actor };
+});
+
+vi.mock('@/rtk-query/design', async (importOriginal) => ({
+  ...(await importOriginal()),
+  useDeployPatternMutation: () => [vi.fn(), {}],
+}));
+vi.mock('../../../ui.config', () => ({ default: {} }));
 import React from 'react';
 import { render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -103,6 +117,28 @@ vi.mock('../../designs/lifecycle/DryRun', () => ({
   DryRunDesign: () => null,
 }));
 
+vi.mock('../../../public/static/img/drawer-icons/lifecycle_mgmt_svg', () => ({
+  default: () => null,
+}));
+
+vi.mock('../../../public/static/img/drawer-icons/performance_svg', () => ({
+  default: () => null,
+}));
+vi.mock('../../../public/static/img/drawer-icons/extensions_svg', () => ({
+  default: () => null,
+}));
+vi.mock('../../../public/static/img/drawer-icons/pattern_svg', () => ({
+  default: () => null,
+}));
+vi.mock('../../../public/static/img/drawer-icons/lifecycle_hover_svg', () => ({
+  default: () => null,
+}));
+vi.mock('../../../public/static/img/drawer-icons/performance_hover_svg', () => ({
+  default: () => null,
+}));
+vi.mock('../../../public/static/img/drawer-icons/configuration_hover_svg', () => ({
+  default: () => null,
+}));
 vi.mock('../../designs/lifecycle/DeployStepper', () => ({
   DeployStepper: () => null,
   UnDeployStepper: () => null,
@@ -166,11 +202,15 @@ vi.mock('@/utils/context/WorkspaceModalContextProvider', () => ({
 
 vi.mock('../NotificationCenter/formatters/relationship_evaluation', () => ({
   RelationshipEvaluationTraceFormatter: () => null,
+  RelationshipEvaluationEventFormatter: () => null,
 }));
 
 vi.mock('@/utils/hooks/useRegistryModal', () => ({
   useRegistryModal: () => ({ openModal: vi.fn() }),
 }));
+
+vi.mock('../../registry/RegistryModal', () => ({ default: () => null }));
+vi.mock('../../workspaces/SpacesSwitcher/SpaceSwitcher', () => ({ default: () => null }));
 
 import {
   MESHERY_EXTENSION_CONTRACT_VERSION,
@@ -275,24 +315,27 @@ describe('NavigatorExtension', () => {
 });
 
 describe('buildExtensionInjectProps', () => {
-  it('satisfies every capability the extension contract declares', () => {
-    // The host <-> extension boundary has no compile-time link: extensions read
-    // these keys off an untyped bag, so a rename here is invisible until the
-    // feature that reads it is dead in production. This assertion is the gate.
-    const report = reportInjectedCapabilities(
-      buildExtensionInjectProps({
-        providerCapabilities: {},
-        selectedK8sContexts: [],
-        currentOrganization: { id: 'org-1' },
-        openWorkspaceModal: vi.fn(),
-        openRegistryModal: vi.fn(),
-        setCurrentLoadedResourceInOrgWorkspaceSession: vi.fn(),
-      }),
-    );
+  it('satisfies the extension contract and injects environment recovery integrations', () => {
+    const openEnvironmentRecoveryDeployModal = vi.fn();
+
+    const injectProps = buildExtensionInjectProps({
+      providerCapabilities: {},
+      selectedK8sContexts: [],
+      currentOrganization: { id: 'org-1' },
+      openWorkspaceModal: vi.fn(),
+      openRegistryModal: vi.fn(),
+      setCurrentLoadedResourceInOrgWorkspaceSession: vi.fn(),
+      openEnvironmentRecoveryDeployModal,
+    });
+
+    const report = reportInjectedCapabilities(injectProps);
 
     expect(
       isInjectedCapabilityReportSatisfied(report),
       String(describeInjectedCapabilityReport(report)),
     ).toBe(true);
+
+    expect(injectProps.openEnvironmentRecoveryDeployModal).toBe(openEnvironmentRecoveryDeployModal);
+    expect(typeof injectProps.hooks.useEnvironmentRecoveryResources).toBe('function');
   });
 });
