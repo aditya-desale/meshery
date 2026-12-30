@@ -1,4 +1,4 @@
-﻿import React, { useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { ValidateDesign } from './ValidateDesign';
 import { DryRunDesign, getTotalCountOfDeploymentErrors } from './DryRun';
 import {
@@ -326,7 +326,7 @@ export const UpdateDeploymentStepper = ({
 
   const FinalizeBackgroundColor = theme.palette?.background?.blur.light;
   const actionFunction = () => {
-    handlePerformDeployment({
+    return handlePerformDeployment({
       design,
       selectedK8sContexts: selectedDeployableK8scontextIds,
     });
